@@ -57,6 +57,9 @@ def write_pivot_to_sheet(writer, sheet_name, pivot_df, start_row, title, filters
     for r in ws.iter_rows(min_row=pivot_start_row, max_row=pivot_start_row + header_rows + data_rows - 1, min_col=start_col, max_col=start_col + num_cols - 1):
         for cell in r:
             cell.border = thin_border
+            # Apply number formatting for amount columns only, not for G/L accounts
+            if isinstance(cell.value, (int, float)) and not any('G/L Account' in str(col) for col in pivot_df.index.names if col is not None):
+                cell.number_format = '#,##0'
 
     for r in range(pivot_start_row, pivot_start_row + header_rows):
         for c in range(start_col, start_col + num_cols):
@@ -73,6 +76,19 @@ def write_pivot_to_sheet(writer, sheet_name, pivot_df, start_row, title, filters
                     ws.cell(row=grand_total_row, column=c).font = header_font
         except (KeyError, TypeError):
             pass
+
+    # --- NEW BORDER FIX for other summary rows ---
+    summary_rows_to_style = ['הוצאות מימון', 'יתרת סגירה ליום', 'Check - תקין']
+    for row_name in summary_rows_to_style:
+        if row_name in pivot_df.index:
+            try:
+                row_idx = pivot_df.index.get_loc(row_name)
+                if isinstance(row_idx, int):
+                    sheet_row = pivot_start_row + header_rows + row_idx
+                    for c in range(start_col, start_col + num_cols):
+                        ws.cell(row=sheet_row, column=c).border = thin_border
+            except (KeyError, TypeError):
+                pass # Ignore if row not found or index is complex
 
     for i in range(num_cols):
         col_letter = get_column_letter(start_col + i)
@@ -96,12 +112,22 @@ def create_lrc_cycle_table(writer, sheet_name, pvbe_df, ra_df, pivot_spec, start
     acc_change_col = all_cols['acc_change_col']
     proc_step_col = all_cols['proc_step_col']
 
+    # Add component and cost element info
     pvbe_df['Component'] = 'PVBE'
     ra_df['Component'] = 'RA'
+    
+    # Combine the dataframes
     base_df = pd.concat([pvbe_df, ra_df])
     
+    # Convert date and create quarter columns
     base_df[date_col] = pd.to_datetime(base_df[date_col], errors='coerce')
     base_df['Quarter'] = base_df[date_col].dt.to_period('Q')
+    
+    # Add cost element column if it exists
+    if all_cols.get('cost_elem_col') in base_df.columns:
+        base_df['Cost_Element'] = base_df[all_cols['cost_elem_col']].fillna('')
+    else:
+        base_df['Cost_Element'] = ''
     base_df['IsQuarterEnd'] = base_df[date_col].dt.is_quarter_end
     base_df['IsQuarterStart'] = base_df[date_col].dt.is_quarter_start
     
@@ -171,12 +197,87 @@ def create_lrc_cycle_table(writer, sheet_name, pvbe_df, ra_df, pivot_spec, start
 
             result_data.append(row_data)
 
+    # Convert result data to DataFrame and ensure numeric values
     result_df = pd.DataFrame(result_data)
-    pivot_df = result_df.pivot_table(index='Row', columns='Quarter', values=['PVBE', 'RA'], aggfunc='sum', fill_value=0)
+    
+    # Add cost elements if available
+    if 'Cost_Element' in base_df.columns and not base_df['Cost_Element'].isna().all():
+        cost_elements = base_df['Cost_Element'].dropna().unique()
+        if len(cost_elements) > 0:
+            result_df['Cost_Element'] = result_df.apply(
+                lambda x: base_df[
+                    (base_df['Quarter'] == x['Quarter']) &
+                    (base_df['IsQuarterEnd'])
+                ]['Cost_Element'].iloc[0] if pd.notna(x['Quarter']) else '',
+                axis=1
+            )
+    
+    # Convert amount columns to numeric before pivoting
+    for col in ['PVBE', 'RA']:
+        result_df[col] = pd.to_numeric(result_df[col], errors='coerce').fillna(0)
+    
+    # Create pivot table with numeric values, including cost elements if available
+    if 'Cost_Element' in result_df.columns and not result_df['Cost_Element'].isna().all():
+        pivot_df = result_df.pivot_table(
+            index='Row',
+            columns=['Quarter', 'Cost_Element'],
+            values=['PVBE', 'RA'],
+            aggfunc='sum',
+            fill_value=0,
+            margins=True,
+            margins_name='Grand Total',
+            observed=True
+        )
+    else:
+        pivot_df = result_df.pivot_table(
+            index='Row',
+            columns='Quarter',
+            values=['PVBE', 'RA'],
+            aggfunc='sum',
+            fill_value=0,
+            margins=True,
+            margins_name='Grand Total',
+            observed=True
+        )
+    
+    # Ensure all values are float type after pivot
+    pivot_df = pivot_df.astype(float)
     
     if not pivot_df.empty:
-        new_columns = [(val, q_label) for q in quarters for val in ['PVBE', 'RA'] if (val, (q_label := quarter_mapping.get(q, str(q)))) in pivot_df.columns]
+        # Handle column ordering based on whether we have cost elements
+        if isinstance(pivot_df.columns, pd.MultiIndex) and len(pivot_df.columns.names) > 2:
+            # We have cost elements - create ordered columns including them
+            new_columns = []
+            for q in quarters:
+                q_label = quarter_mapping.get(q, str(q))
+                cost_elements = sorted(result_df['Cost_Element'].unique())
+                for ce in cost_elements:
+                    for val in ['PVBE', 'RA']:
+                        if (val, q_label, ce) in pivot_df.columns:
+                            new_columns.append((val, q_label, ce))
+            
+            # Add grand total columns if they exist
+            if ('PVBE', 'Grand Total', '') in pivot_df.columns:
+                new_columns.extend([('PVBE', 'Grand Total', ''), ('RA', 'Grand Total', '')])
+        else:
+            # Regular two-level columns without cost elements
+            new_columns = [(val, q_label) for q in quarters for val in ['PVBE', 'RA'] 
+                         if (val, (q_label := quarter_mapping.get(q, str(q)))) in pivot_df.columns]
+            # Drop the existing grand total columns
+            pivot_df = pivot_df.drop(('PVBE', 'Grand Total'), axis=1, errors='ignore')
+            pivot_df = pivot_df.drop(('RA', 'Grand Total'), axis=1, errors='ignore')
+        
+        # Apply the new column order
         pivot_df = pivot_df[new_columns]
+        
+        # Calculate totals for PVBE and RA separately
+        total_pvbe = pivot_df.xs('PVBE', axis=1, level=0).sum(axis=1)
+        total_ra = pivot_df.xs('RA', axis=1, level=0).sum(axis=1)
+        
+        # Add the grand total columns
+        pivot_df[('PVBE', 'Grand Total')] = total_pvbe
+        pivot_df[('RA', 'Grand Total')] = total_ra
+        
         finance_rows = ['צבירת ריבית', 'שינוי בריבית שוטפת', 'אינפלציה']
         closing_rows = ['יתרת פתיחה', 'עסק חדש', 'שחרור', 'תיאומים בהתאם לניסיון', 'שינוי הנחות', 'שינוי ל LRR', 'זקיפה לCSM', 'הוצאות מימון']
         pivot_df.loc['יתרת סגירה ליום'] = pivot_df.loc[closing_rows].sum()
@@ -316,8 +417,27 @@ def create_lic_cycle_table(writer, sheet_name, filtered_out_df, filtered_in_df, 
 
             result_data.append(row_data)
 
+    # Convert result data to DataFrame and ensure numeric values
     result_df = pd.DataFrame(result_data)
-    pivot_df = result_df.pivot_table(index='Row', columns='Quarter', values=['PVBE', 'RA'], aggfunc='sum', fill_value=0)
+    
+    # Convert amount columns to numeric before pivoting
+    for col in ['PVBE', 'RA']:
+        result_df[col] = pd.to_numeric(result_df[col], errors='coerce').fillna(0)
+    
+    # Create pivot table with numeric values
+    pivot_df = result_df.pivot_table(
+        index='Row',
+        columns='Quarter',
+        values=['PVBE', 'RA'],
+        aggfunc='sum',
+        fill_value=0,
+        margins=True,
+        margins_name='Grand Total',
+        observed=True
+    )
+    
+    # Ensure all values are float type
+    pivot_df = pivot_df.astype(float)
     
     if not pivot_df.empty:
         new_columns = [(val, q_label) for q in quarters for val in ['PVBE', 'RA'] if (val, (q_label := quarter_mapping.get(q, str(q)))) in pivot_df.columns]
@@ -409,8 +529,26 @@ def create_csm_cycle_table(writer, sheet_name, csm_df, fv_df, pivot_spec, start_
 
             result_data.append(row_data)
 
+    # Convert result data to DataFrame and ensure numeric values
     result_df = pd.DataFrame(result_data)
-    pivot_df = result_df.pivot_table(index='Row', columns='Quarter', values=['CSM'], aggfunc='sum', fill_value=0)
+    
+    # Convert amount column to numeric before pivoting
+    result_df['CSM'] = pd.to_numeric(result_df['CSM'], errors='coerce').fillna(0)
+    
+    # Create pivot table with numeric values
+    pivot_df = result_df.pivot_table(
+        index='Row',
+        columns='Quarter',
+        values=['CSM'],
+        aggfunc='sum',
+        fill_value=0,
+        margins=True,
+        margins_name='Grand Total',
+        observed=True
+    )
+    
+    # Ensure all values are float type
+    pivot_df = pivot_df.astype(float)
     
     if not pivot_df.empty:
         new_columns = [('CSM', q_label) for q in quarters if ('CSM', (q_label := quarter_mapping.get(q, str(q)))) in pivot_df.columns]
@@ -808,8 +946,38 @@ def create_final_report(file_path, output_path):
                         df1, d_filters1 = get_filtered_df(df, spec1, all_cols)
                         df2, d_filters2 = get_filtered_df(df, spec2, all_cols)
                         
-                        pivot1_df = pd.pivot_table(df1, values=all_cols['amount_col'], index=[all_cols[i] for i in spec1['index']], columns=all_cols[spec1['columns']], aggfunc="sum", fill_value=0, margins=True, margins_name='Grand Total')
-                        pivot2_df = pd.pivot_table(df2, values=all_cols['amount_col'], index=[all_cols[i] for i in spec2['index']], columns=all_cols[spec2['columns']], aggfunc="sum", fill_value=0, margins=True, margins_name='Grand Total')
+                        # Ensure amount columns are numeric
+                        df1[all_cols['amount_col']] = pd.to_numeric(df1[all_cols['amount_col']], errors='coerce').fillna(0)
+                        df2[all_cols['amount_col']] = pd.to_numeric(df2[all_cols['amount_col']], errors='coerce').fillna(0)
+                        
+                        # Create pivot tables with numeric values
+                        pivot1_df = pd.pivot_table(
+                            df1, 
+                            values=all_cols['amount_col'], 
+                            index=[all_cols[i] for i in spec1['index']], 
+                            columns=all_cols[spec1['columns']], 
+                            aggfunc="sum", 
+                            fill_value=0, 
+                            margins=True, 
+                            margins_name='Grand Total',
+                            observed=True
+                        )
+                        
+                        pivot2_df = pd.pivot_table(
+                            df2, 
+                            values=all_cols['amount_col'], 
+                            index=[all_cols[i] for i in spec2['index']], 
+                            columns=all_cols[spec2['columns']], 
+                            aggfunc="sum", 
+                            fill_value=0, 
+                            margins=True, 
+                            margins_name='Grand Total',
+                            observed=True
+                        )
+                        
+                        # Ensure all values are float type
+                        pivot1_df = pivot1_df.astype(float)
+                        pivot2_df = pivot2_df.astype(float)
                         
                         table_positions[sheet_name].append((spec1['title'], current_row))
                         row_after_1 = write_pivot_to_sheet(writer, sheet_name, pivot1_df, start_row=current_row, title=spec1['title'], filters=d_filters1)
@@ -822,13 +990,40 @@ def create_final_report(file_path, output_path):
                         
                         index_cols = [all_cols[i] for i in pivot_spec['index']] if isinstance(pivot_spec['index'], list) else all_cols[pivot_spec['index']]
                         column_col = all_cols[pivot_spec['columns']] if pivot_spec.get('columns') else None
-                        pivot_df = pd.pivot_table(df_filtered, values=all_cols['amount_col'], index=index_cols, columns=column_col, aggfunc="sum", fill_value=0, margins=True, margins_name='Grand Total')
+                        # Ensure amount column is numeric
+                        df_filtered[all_cols['amount_col']] = pd.to_numeric(df_filtered[all_cols['amount_col']], errors='coerce').fillna(0)
+                        
+                        # Create pivot table with numeric values
+                        pivot_df = pd.pivot_table(
+                            df_filtered, 
+                            values=all_cols['amount_col'], 
+                            index=index_cols, 
+                            columns=column_col, 
+                            aggfunc="sum", 
+                            fill_value=0, 
+                            margins=True, 
+                            margins_name='Grand Total',
+                            observed=True
+                        )
+                        
+                        # Ensure all values are float type
+                        pivot_df = pivot_df.astype(float)
                         
                         if 'column_filter' in pivot_spec:
+                            # Filter columns according to the spec, preserving order
                             existing_columns = [col for col in pivot_spec['column_filter'] if col in pivot_df.columns]
+                            
+                            # Check if any columns remain after filtering
                             if existing_columns:
-                                if 'Grand Total' in pivot_df.columns: existing_columns.append('Grand Total')
+                                # Select only the desired columns, excluding the original Grand Total
                                 pivot_df = pivot_df[existing_columns]
+                                
+                                # Recalculate the Grand Total column to sum only the visible columns
+                                pivot_df['Grand Total'] = pivot_df.sum(axis=1)
+                                
+                                # Recalculate the Grand Total row to be consistent with the new column totals
+                                if 'Grand Total' in pivot_df.index:
+                                    pivot_df.loc['Grand Total'] = pivot_df.loc[pivot_df.index != 'Grand Total'].sum()
                         
                         title_fill = PatternFill(start_color=pivot_spec['title_color'], end_color=pivot_spec['title_color'], fill_type="solid") if 'title_color' in pivot_spec else None
                         table_positions[sheet_name].append((pivot_spec['title'], current_row))
