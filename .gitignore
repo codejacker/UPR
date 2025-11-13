@@ -1,0 +1,12 @@
+*
+!.gitignore
+!.gitattributes
+!/Documents/
+!/Documents/Q3_run/
+!/styled_pivot_automation_good_version.py
+!/styled_pivot_automation_good_version_fix.py
+!/Documents/Q3_run/SL_Results_QS4_4000_Q225_27052025.xlsx
+!/Documents/Q3_run/old/
+!/Documents/Q3_run/ORG/
+!/Documents/Q3_run/output/
+!/Documents/Q3_run/run/
